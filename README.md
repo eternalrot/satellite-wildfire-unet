@@ -10,7 +10,7 @@
 
 Pixel-level wildfire segmentation from **Sentinel-2** multispectral imagery using a **U-Net**, with an interactive web map that overlays the detections on **NASA FIRMS** hotspots.
 
-> 🚧 **Work in progress.** First results on one region are in [Results](#results); the API endpoint is not wired to the model yet.
+> Student project: one region (central Portugal, August 2025 fires). Results and limitations are in [Results](#results).
 
 ---
 
@@ -231,7 +231,7 @@ The tuned NBR threshold ends up marking almost the whole test area as burned (pr
 - [x] Dataset builder (patches, masks, region-based split) - untested on real data
 - [x] NBR baseline
 - [x] U-Net training loop with Dice + BCE - untested on real data
-- [ ] Evaluation report on real data
+- [x] Evaluation on real data (single region, see Results)
 - [x] FastAPI `/predict` (bbox + date → scene download → U-Net → GeoJSON) and `/predict/scene`
 - [x] Folium map with FIRMS overlay
 - [x] Docker + GitHub Actions CI
