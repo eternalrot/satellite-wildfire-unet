@@ -138,14 +138,31 @@ python -m src.train --epochs 5 --no-pretrained
 **5. Run the API**
 
 ```bash
+# which checkpoint to serve (defaults: checkpoints/best.pt, resnet18, 0.5)
+export MODEL_PATH=checkpoints/resnet18.pt MODEL_ENCODER=resnet18 MODEL_THRESHOLD=0.4
 uvicorn api.main:app --reload
 ```
+
+Interactive docs: http://localhost:8000/docs
+
+| Endpoint | What it does |
+|----------|--------------|
+| `GET /health` | status and whether the checkpoint was found |
+| `GET /scenes` | scenes already downloaded to `data/raw` |
+| `POST /predict/scene` | predict on a downloaded scene, no credentials needed |
+| `POST /predict` | find the Sentinel-2 scene for a bbox and date, download the crop (CDSE S3 keys), predict |
 
 ```bash
 curl -X POST http://localhost:8000/predict \
   -H "Content-Type: application/json" \
-  -d '{"bbox": [-8.2, 39.5, -7.8, 39.9], "date": "2025-08-14"}'
+  -d '{"bbox": [-8.0, 40.1, -7.7, 40.3], "date": "2025-08-23", "threshold": 0.4}'
+
+curl -X POST http://localhost:8000/predict/scene \
+  -H "Content-Type: application/json" \
+  -d '{"scene": "portugal_arganil/S2A_MSIL2A_20250823T112131_N0511_R037_T29TNE_20250823T162957"}'
 ```
+
+The bbox is limited to 0.5 square degrees so a CPU request finishes in minutes. Downloaded crops are cached in `data/api_cache/`.
 
 Example response:
 
@@ -215,7 +232,7 @@ The tuned NBR threshold ends up marking almost the whole test area as burned (pr
 - [x] NBR baseline
 - [x] U-Net training loop with Dice + BCE - untested on real data
 - [ ] Evaluation report on real data
-- [ ] FastAPI `/predict` (needs scene fetch wired in)
+- [x] FastAPI `/predict` (bbox + date → scene download → U-Net → GeoJSON) and `/predict/scene`
 - [x] Folium map with FIRMS overlay
 - [x] Docker + GitHub Actions CI
 - [ ] Pretrained encoder comparison (ResNet / EfficientNet)

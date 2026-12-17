@@ -17,3 +17,4 @@ folium>=0.15
 matplotlib>=3.8
 wandb>=0.16
 pytest>=8.0
+httpx>=0.27
