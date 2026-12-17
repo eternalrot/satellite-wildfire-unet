@@ -32,7 +32,7 @@ import pandas as pd
 import rasterio
 
 from src.config import BANDS, PATCH_SIZE, PROCESSED_DIR, RAW_DIR, REGIONS
-from src.data.preprocess import hotspot_mask
+from src.data.preprocess import hotspot_mask, nbr
 
 TILE_RE = re.compile(r"_T(\d{2}[A-Z]{3})_")
 
@@ -42,18 +42,78 @@ def tile_of(scene_name: str) -> str:
     return m.group(1) if m else scene_name
 
 
-def load_mask(scene_dir, firms: pd.DataFrame, buffer_px: int, day_window: int):
-    """Fire mask for a scene (reads only B02's header, not the pixels)."""
+def load_mask(scene_dir, firms: pd.DataFrame, buffer_px: int, day_window: int,
+              label_mode: str = "firms", nbr_threshold: float = -0.05, near_px: int = 150):
+    """Fire mask for a scene.
+
+    firms:   a square of +-buffer_px around every FIRMS hotspot (weak, blocky labels; FIRMS
+             pixels are 375 m and only mark where the satellite saw heat, not the whole scar)
+    refined: firms squares PLUS pixels with NBR < nbr_threshold within near_px (10 m px;
+             150 = 1.5 km) of a hotspot - FIRMS says where, the SWIR/NIR burn index says how far
+    """
     day = datetime.strptime((scene_dir / "date.txt").read_text().strip(), "%Y-%m-%d").date()
     near = firms[
         pd.to_datetime(firms["acq_date"]).dt.date.between(day - timedelta(days=day_window),
                                                            day + timedelta(days=day_window))
     ]
+    lons, lats = near["longitude"].to_numpy(), near["latitude"].to_numpy()
     with rasterio.open(scene_dir / "B02.tif") as src:
-        mask = hotspot_mask(src.shape, src.transform, near["longitude"].to_numpy(),
-                            near["latitude"].to_numpy(), buffer_px, crs=src.crs)
-        mask[src.read(1) == 0] = 0  # no fire labels outside the satellite swath (nodata)
+        mask = hotspot_mask(src.shape, src.transform, lons, lats, buffer_px, crs=src.crs)
+        nodata = src.read(1) == 0
+        transform, crs = src.transform, src.crs
+    if label_mode == "refined" and len(near):
+        with rasterio.open(scene_dir / "B08.tif") as s8, rasterio.open(scene_dir / "B12.tif") as s12:
+            index = nbr(s8.read(1), s12.read(1))
+        close = hotspot_mask(mask.shape, transform, lons, lats, near_px, crs=crs).astype(bool)
+        mask = (mask.astype(bool) | ((index < nbr_threshold) & close)).astype(np.uint8)
+    mask[nodata] = 0  # no fire labels outside the satellite swath (nodata)
     return mask, len(near)
+
+
+def scene_date(scene_dir):
+    return datetime.strptime((scene_dir / "date.txt").read_text().strip(), "%Y-%m-%d").date()
+
+
+def auto_fire_start(firms: pd.DataFrame, min_hotspots: int = 30):
+    """First day with at least min_hotspots FIRMS detections (start of the big fires)."""
+    counts = firms.groupby("acq_date").size()
+    days = sorted(counts[counts >= min_hotspots].index)
+    return datetime.strptime(days[0], "%Y-%m-%d").date() if days else None
+
+
+def empty_mask(scene_dir) -> np.ndarray:
+    with rasterio.open(scene_dir / "B02.tif") as src:
+        return np.zeros(src.shape, dtype=np.uint8)
+
+
+def load_mask_dnbr(post_dir, pre_dir, firms: pd.DataFrame, fire_start, near_px: int = 300,
+                   threshold: float = 0.27, day_window: int = 2):
+    """Burn-scar mask from the differenced NBR of a pre-fire and a post-fire scene.
+
+    dNBR = NBR(pre) - NBR(post); > 0.27 is the usual USGS "moderate burn severity" cut.
+    The mask is kept only within near_px (10 m px; 300 = 3 km) of a FIRMS hotspot detected
+    between fire_start and the post scene, which removes seasonal / cloud / shadow changes.
+    The label uses the PRE image too, but the model only ever sees the post image, so
+    learning it is a real task (recognise a burn scar without knowing the "before"), and the
+    single-image NBR baseline is a fair opponent. Returns None if the grids differ.
+    """
+    post_date = scene_date(post_dir)
+    hot = firms[pd.to_datetime(firms["acq_date"]).dt.date.between(
+        fire_start, post_date + timedelta(days=day_window))]
+    with rasterio.open(post_dir / "B02.tif") as src:
+        shape, transform, crs = src.shape, src.transform, src.crs
+    def read(d, band):
+        with rasterio.open(d / f"{band}.tif") as s:
+            return s.read(1)
+    pre8, pre12, post8, post12 = (read(pre_dir, "B08"), read(pre_dir, "B12"),
+                                  read(post_dir, "B08"), read(post_dir, "B12"))
+    if pre8.shape != shape:
+        return None
+    dnbr = nbr(pre8, pre12) - nbr(post8, post12)
+    close = hotspot_mask(shape, transform, hot["longitude"].to_numpy(), hot["latitude"].to_numpy(),
+                         near_px, crs=crs).astype(bool)
+    mask = (dnbr > threshold) & (pre8 > 0) & (post8 > 0) & close
+    return mask.astype(np.uint8), len(hot)
 
 
 def load_image(scene_dir) -> np.ndarray:
@@ -120,6 +180,57 @@ def iter_patches(image, size):
             yield ri, ci, img.astype(np.float32) / 10000.0  # L2A reflectance scale
 
 
+DNBR_CTX = {}  # scene_dir -> (kind, pre_dir, fire_start)
+
+
+def prepare_dnbr_scenes(scenes, args):
+    """Pair every post-fire scene with the latest pre-fire scene of the same tile.
+
+    Pre-fire scenes stay in the dataset as all-zero negatives. Post-fire scenes of tiles
+    without a pre-fire scene are skipped (download one with sentinel.py --date <before fire>).
+    """
+    kept = []
+    by_region = {}
+    for r, d, f in scenes:
+        by_region.setdefault(r, []).append((d, f))
+    for region, items in by_region.items():
+        firms = items[0][1]
+        fire_start = args.fire_start or auto_fire_start(firms)
+        if fire_start is None:
+            print(f"{region}: no fire start found in FIRMS data")
+            continue
+        print(f"{region}: fire start {fire_start}")
+        pre = {}
+        for d, _ in items:
+            if scene_date(d) < fire_start:
+                t = tile_of(d.name)
+                if t not in pre or scene_date(d) > scene_date(pre[t]):
+                    pre[t] = d
+        for d, f in items:
+            t = tile_of(d.name)
+            if scene_date(d) < fire_start:
+                DNBR_CTX[d] = ("pre", None, fire_start)
+            elif t in pre:
+                DNBR_CTX[d] = ("post", pre[t], fire_start)
+            else:
+                print(f"  skip {d.name}: no pre-fire scene for tile {t}")
+                continue
+            kept.append((region, d, f))
+    return kept
+
+
+def scene_dnbr_mask(region, scene_dir, firms, args):
+    kind, pre_dir, fire_start = DNBR_CTX[scene_dir]
+    if kind == "pre":
+        return empty_mask(scene_dir), 0
+    out = load_mask_dnbr(scene_dir, pre_dir, firms, fire_start, args.near_px_dnbr,
+                         args.dnbr_threshold, args.day_window)
+    if out is None:
+        print(f"  {scene_dir.name}: grid differs from pre-fire scene {pre_dir.name}, mask left empty")
+        return empty_mask(scene_dir), 0
+    return out
+
+
 def main(argv=None) -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--region", choices=REGIONS, help="use only this region, split by spatial blocks")
@@ -128,6 +239,16 @@ def main(argv=None) -> None:
                    help="auto = tile if the region has 3+ tiles, else block")
     p.add_argument("--block-patches", type=int, default=8, help="block side, in patches")
     p.add_argument("--buffer-px", type=int, default=25)
+    p.add_argument("--label-mode", choices=["firms", "refined", "dnbr"], default="dnbr",
+                   help="dnbr = burn scar from pre/post-fire dNBR near hotspots (recommended); "
+                        "firms = hotspot squares only; refined = squares + NBR scar near hotspots")
+    p.add_argument("--fire-start", type=lambda x: datetime.strptime(x, "%Y-%m-%d").date(),
+                   help="dnbr: first day of the fires (default: first day with 30+ hotspots)")
+    p.add_argument("--dnbr-threshold", type=float, default=0.27)
+    p.add_argument("--near-px-dnbr", type=int, default=300,
+                   help="dnbr: max distance (10 m px) from a hotspot for a burned pixel")
+    p.add_argument("--nbr-threshold", type=float, default=-0.05)
+    p.add_argument("--near-px", type=int, default=150, help="refined labels: max distance to a hotspot")
     p.add_argument("--day-window", type=int, default=2)
     p.add_argument("--neg-ratio", type=float, default=3.0,
                    help="keep this many fire-free patches per fire patch in train (0 = keep all)")
@@ -144,10 +265,17 @@ def main(argv=None) -> None:
         firms = pd.read_csv(region_dir / "firms.csv")
         scenes += [(region, d, firms) for d in sorted(region_dir.iterdir()) if d.is_dir()]
 
+    if args.label_mode == "dnbr":
+        scenes = prepare_dnbr_scenes(scenes, args)
+
     # pass 1 (cheap): which blocks of which tile ever contain fire?
     masks, blocks, tile_fire = {}, {}, {}
     for region, scene_dir, firms in scenes:
-        mask, n_hot = load_mask(scene_dir, firms, args.buffer_px, args.day_window)
+        if args.label_mode == "dnbr":
+            mask, n_hot = scene_dnbr_mask(region, scene_dir, firms, args)
+        else:
+            mask, n_hot = load_mask(scene_dir, firms, args.buffer_px, args.day_window,
+                                    args.label_mode, args.nbr_threshold, args.near_px)
         masks[scene_dir] = mask
         print(f"{scene_dir.name}: {n_hot} hotspots in date window, {int(mask.sum())} fire pixels")
         grid = patch_fire_grid(mask, args.patch_size)

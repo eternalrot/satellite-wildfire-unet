@@ -28,12 +28,13 @@ def load_scene(scene_dir: Path):
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--scene", required=True)
-    p.add_argument("--checkpoint", required=True)
+    p.add_argument("--checkpoint", default="checkpoints/best.pt")
     p.add_argument("--encoder", default="resnet34")
     p.add_argument("--threshold", type=float, default=0.5)
     p.add_argument("--out", default="pred.geojson")
     p.add_argument("--map")
     p.add_argument("--firms")
+    p.add_argument("--firms-since", help="show hotspots from this date (YYYY-MM-DD) only")
     args = p.parse_args()
 
     image, transform, crs = load_scene(Path(args.scene))
@@ -49,7 +50,9 @@ def main() -> None:
         import pandas as pd
         from src.visualize import build_map
         firms = pd.read_csv(args.firms) if args.firms else None
-        build_map(gj, firms).save(args.map)
+        date_file = Path(args.scene) / "date.txt"
+        until = date_file.read_text().strip() if date_file.exists() else None
+        build_map(gj, firms, until=until, since=args.firms_since).save(args.map)
         print(f"map -> {args.map}")
 
 

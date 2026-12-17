@@ -5,23 +5,43 @@ import numpy as np
 import torch
 
 
-@torch.no_grad()
-def predict_probs(model, image: np.ndarray, size: int = 256, device: str = "cpu") -> np.ndarray:
-    """Tile a CxHxW image into size x size windows, predict, stitch back to HxW probabilities.
+def _window(size: int) -> np.ndarray:
+    """2-D weight that is ~1 in the middle of a tile and falls to ~0 at its edges."""
+    w = np.hanning(size + 2)[1:-1]
+    return np.outer(w, w).astype(np.float32) + 1e-3
 
-    Edge tiles are zero-padded, so scenes need not be multiples of `size`.
+
+@torch.no_grad()
+def predict_probs(model, image: np.ndarray, size: int = 256, device: str = "cpu",
+                  stride: int | None = None, batch: int = 8) -> np.ndarray:
+    """Sliding-window prediction over a CxHxW image, stitched into HxW probabilities.
+
+    Tiles overlap by half (stride = size // 2) and are blended with a Hann window, so the
+    U-Net's weak predictions near tile borders do not leave a grid pattern. The scene is
+    reflect-padded so border pixels also get centred tiles; nodata pixels (all bands 0)
+    get probability 0.
     """
     model.eval().to(device)
-    _, h, w = image.shape
-    probs = np.zeros((h, w), dtype=np.float32)
-    for r in range(0, h, size):
-        for c in range(0, w, size):
-            tile = image[:, r:r + size, c:c + size]
-            th, tw = tile.shape[1:]
-            pad = np.zeros((image.shape[0], size, size), dtype=np.float32)
-            pad[:, :th, :tw] = tile
-            out = torch.sigmoid(model(torch.from_numpy(pad)[None].to(device)))[0, 0].cpu().numpy()
-            probs[r:r + th, c:c + tw] = out[:th, :tw]
+    stride = stride or size // 2
+    c, h, w = image.shape
+    pad = size // 2
+    ph = (-(h + 2 * pad - size)) % stride
+    pw = (-(w + 2 * pad - size)) % stride
+    img = np.pad(image, ((0, 0), (pad, pad + ph), (pad, pad + pw)), mode="reflect")
+    H, W = img.shape[1:]
+    acc = np.zeros((H, W), np.float32)
+    wsum = np.zeros((H, W), np.float32)
+    win = _window(size)
+    coords = [(r, q) for r in range(0, H - size + 1, stride) for q in range(0, W - size + 1, stride)]
+    for i in range(0, len(coords), batch):
+        chunk = coords[i:i + batch]
+        x = torch.from_numpy(np.stack([img[:, r:r + size, q:q + size] for r, q in chunk])).float()
+        out = torch.sigmoid(model(x.to(device)))[:, 0].cpu().numpy()
+        for (r, q), o in zip(chunk, out):
+            acc[r:r + size, q:q + size] += o * win
+            wsum[r:r + size, q:q + size] += win
+    probs = (acc / wsum)[pad:pad + h, pad:pad + w]
+    probs[(image == 0).all(axis=0)] = 0.0
     return probs
 
 

@@ -10,7 +10,7 @@
 
 Pixel-level wildfire segmentation from **Sentinel-2** multispectral imagery using a **U-Net**, with an interactive web map that overlays the detections on **NASA FIRMS** hotspots.
 
-> 🚧 **Work in progress.** The sections below describe the planned pipeline. Results will be added once training is complete.
+> 🚧 **Work in progress.** First results on one region are in [Results](#results); the API endpoint is not wired to the model yet.
 
 ---
 
@@ -101,7 +101,8 @@ export FIRMS_MAP_KEY="your_firms_key"
 ```bash
 python -m src.data.firms --region portugal_centro --start 2025-07-01 --end 2025-09-30
 export CDSE_S3_ACCESS_KEY=... CDSE_S3_SECRET_KEY=...   # Copernicus S3 keys
-python -m src.data.sentinel --region portugal_centro --date 2025-08-14 --n 3
+python -m src.data.sentinel --region portugal_arganil --date 2025-08-09   # pre-fire scenes
+python -m src.data.sentinel --region portugal_arganil --date 2025-08-21   # post-fire scenes
 # one region only: split by spatial blocks (70/15/15), fire blocks spread over all splits
 python -m src.data.build_dataset --region portugal_centro --patch-size 256 --buffer-px 25
 ```
@@ -183,17 +184,25 @@ model = smp.Unet(
 
 ## Results
 
-> To be added after training.
+Single region `portugal_arganil` (central Portugal, Aug 2025 fires), labels from `--label-mode dnbr`, spatial block split, U-Net with a ResNet-18 encoder trained 30 epochs on CPU. Thresholds for both methods are tuned on the validation split, metrics are pixel-level on the test split.
 
 | Method | IoU | Dice / F1 | Precision | Recall |
 |--------|-----|-----------|-----------|--------|
-| NBR threshold (baseline) | – | – | – | – |
-| U-Net | – | – | – | – |
+| NBR threshold (baseline, t = 0.225) | 0.050 | 0.096 | 0.050 | 0.9995 |
+| U-Net, ResNet-18, run 1 (t = 0.65) | **0.138** | **0.243** | 0.333 | **0.192** |
+| U-Net, ResNet-18, run 2 (t = 0.70) | 0.106 | 0.192 | **0.376** | 0.129 |
+| U-Net, ResNet-34, 128 px crops (t = 0.70) | 0.026 | 0.050 | 0.105 | 0.033 |
+
+The tuned NBR threshold ends up marking almost the whole test area as burned (precision = the share of burned pixels in test), so a single-image NBR cut cannot separate fresh burn scars from dry summer vegetation here. The ResNet-18 U-Net is 2–2.7× better than the baseline in IoU, with much higher precision but low recall: it finds the dark burn scars and leaves out many labelled pixels. Two identical ResNet-18 runs differ by 0.03 IoU, and the larger ResNet-34 reached a similar validation score but collapsed on test, so with this little fire data the results vary a lot between runs and the model overfits to the validation fires.
+
+![Test patches: true colour, SWIR false colour, dNBR label, U-Net probability](docs/pred.jpg)
+
+**Limitations.** One region and one fire season, a small number of distinct fires, labels derived automatically from dNBR and FIRMS (no manual annotation), CPU-only training. Cloudy patches still produce false positives.
 
 ## Challenges
 
 - **Class imbalance**: fire is under 1% of pixels → Dice + BCE loss.
-- **Noisy labels**: FIRMS accuracy is ~375 m–1 km vs. 10–20 m Sentinel-2 pixels (weak supervision).
+- **Noisy labels**: FIRMS accuracy is ~375 m–1 km vs. 10–20 m Sentinel-2 pixels, and a square around a hotspot covers only part of a burn scar. `build_dataset --label-mode` therefore offers three label sources: `dnbr` (default, recommended: burn scar = dNBR > 0.27 between a pre-fire and a post-fire scene of the same tile, kept within 3 km of a FIRMS hotspot detected during the fires), `refined` (hotspot squares + single-image NBR near hotspots) and `firms` (squares only). With `dnbr` the label uses the pre-fire image, but the model only sees the post-fire scene, so the task is to recognise a burn scar without the "before" picture, and the single-image NBR threshold is a fair baseline. Pre-fire scenes stay in the dataset as all-zero negatives.
 - **Clouds and date mismatch** between hotspots and acquisitions.
 - **Data size**: the study is limited to one or two regions (e.g. Portugal, Greece, or California fire seasons).
 

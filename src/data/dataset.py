@@ -9,19 +9,36 @@ from torch.utils.data import Dataset
 
 
 class PatchDataset(Dataset):
-    def __init__(self, root: Path, augment: bool = False):
+    def __init__(self, root: Path, augment: bool = False, cache: bool = True, crop: int | None = None):
+        """cache: keep all patches in RAM (each .npz is read from disk once, not every epoch).
+        crop: random crop of this size per sample (training only) - 128 is ~4x faster than 256."""
         self.files = sorted(Path(root).glob("*.npz"))
         self.augment = augment
+        self.crop = crop
+        self._mem = {}
+        self.cache = cache
+
+    def _load(self, i):
+        if i in self._mem:
+            return self._mem[i]
+        d = np.load(self.files[i])
+        item = (d["image"].astype(np.float32), d["mask"].astype(np.float32))
+        if self.cache:
+            self._mem[i] = item
+        return item
 
     def __len__(self) -> int:
         return len(self.files)
 
     def __getitem__(self, i):
-        d = np.load(self.files[i])
-        img, mask = d["image"].astype(np.float32), d["mask"].astype(np.float32)
+        img, mask = self._load(i)
+        if self.crop and self.crop < img.shape[1]:
+            r = np.random.randint(img.shape[1] - self.crop + 1)
+            c = np.random.randint(img.shape[2] - self.crop + 1)
+            img, mask = img[:, r:r + self.crop, c:c + self.crop], mask[r:r + self.crop, c:c + self.crop]
         if self.augment:
             img, mask = _augment(img, mask)
-        return torch.from_numpy(img), torch.from_numpy(mask)[None]
+        return torch.from_numpy(np.ascontiguousarray(img)), torch.from_numpy(np.ascontiguousarray(mask))[None]
 
 
 def _augment(img: np.ndarray, mask: np.ndarray):
